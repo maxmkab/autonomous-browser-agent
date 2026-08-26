@@ -1,0 +1,78 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+# Свой замок на проект: деплой агента не пересекается с деплоем «Регламента».
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Сверка версий Playwright
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-playwright.sh
+
+  deploy:
+    name: Деплой на VPS
+    needs: guard
+    runs-on: ubuntu-latest
+    env:
+      PROJECT: browser-agent
+      REMOTE_DIR: /srv/browser-agent
+    steps:
+      - name: Проверка секретов
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          missing=""
+          for s in VPS_HOST VPS_USER VPS_SSH_KEY; do
+            [ -n "${!s:-}" ] || missing="$missing $s"
+          done
+          if [ -n "$missing" ]; then
+            echo "нет секретов:$missing — добавьте их в Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+          echo "секреты на месте"
+
+      - name: SSH-ключ и known_hosts
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Деплой
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes "$VPS_USER@$VPS_HOST" bash -s <<EOF
+          set -euo pipefail
+          cd $REMOTE_DIR
+          # reset вместо pull: в прошлый раз чекаут остался на старом коммите
+          git fetch --all --prune
+          git reset --hard origin/main
+          # --no-cache обязателен при смене базового образа Playwright
+          docker compose -p $PROJECT build --pull --no-cache
+          docker compose -p $PROJECT up -d --remove-orphans
+          docker compose -p $PROJECT ps
+          EOF
+
+      - name: Смоук-тест снапшота
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes "$VPS_USER@$VPS_HOST" \
+            "docker compose -p $PROJECT -f $REMOTE_DIR/docker-compose.yml exec -T browser-agent python main.py snapshot --url https://example.com | head -40"
