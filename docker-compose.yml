@@ -1,0 +1,22 @@
+services:
+  browser-agent:
+    build: .
+    image: browser-agent
+    container_name: browser-agent
+    restart: unless-stopped
+    # Критично: дефолтные 64 МБ /dev/shm роняют Chromium на тяжёлых страницах.
+    shm_size: "1gb"
+    env_file:
+      - .env
+    environment:
+      HEADLESS: "true"
+      BLOCK_MEDIA: "true"
+      TZ: Europe/Moscow
+    volumes:
+      - ./state:/app/state
+    command: ["python", "main.py", "daemon", "--interval", "300"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
